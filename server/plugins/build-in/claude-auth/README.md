@@ -110,11 +110,13 @@ The plugin sends Bearer authorization, `anthropic-version: 2023-06-01`, and
 `anthropic-beta: oauth-2025-04-20`. Following upstream PR #493 commit `945527d`, it prepends the
 fixed system block `You are Claude Code, Anthropic's official CLI for Claude.` before the original
 user instructions, which remain a separate, unchanged block. That upstream commit reports the prefix
-as required for Opus subscription calls. This plugin does not forge a Claude CLI version for inference.
+as required for Opus subscription calls. This plugin does not forge a Claude CLI version for
+inference.
 
 A live Haiku request succeeded without the prefix on 2026-09-30. That result does not establish
 compatibility with every model or account. OAuth login and quota lookup do not guarantee inference
-access; a successful live request is required to verify compatibility for the selected account/model.
+access; a successful live request is required to verify compatibility for the selected
+account/model.
 
 ## Install and try
 
