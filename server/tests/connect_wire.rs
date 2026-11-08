@@ -94,6 +94,164 @@ fn captured_kv_ack_hex_decodes_as_agent_client_message() {
     ));
 }
 
+fn append_request(message: &pb::AgentClientMessage, binary: bool) -> ai::BidiAppendRequest {
+    let payload = message.encode_to_vec();
+    ai::BidiAppendRequest {
+        request_id: Some(ai::BidiRequestId {
+            request_id: "encoding-request".into(),
+        }),
+        append_seqno: 7,
+        data: if binary {
+            String::new()
+        } else {
+            hex::encode(&payload)
+        },
+        data_binary: if binary { payload } else { Vec::new() },
+    }
+}
+
+#[test]
+fn bidi_append_binary_and_hex_decode_the_same_message() {
+    let message = pb::AgentClientMessage {
+        message: Some(pb::agent_client_message::Message::RunRequest(
+            pb::AgentRunRequest {
+                requested_model: Some(pb::RequestedModel {
+                    model_id: "test-model".into(),
+                    ..Default::default()
+                }),
+                conversation_id: Some("encoding-conversation".into()),
+                ..Default::default()
+            },
+        )),
+    };
+    for binary in [false, true] {
+        let request = append_request(&message, binary);
+        let wire = request.encode_to_vec();
+        let request = ai::BidiAppendRequest::decode(wire.as_slice()).unwrap();
+        let decoded = cursor::bidi::decode(&request).unwrap();
+        assert_eq!(decoded.request_id, "encoding-request");
+        assert_eq!(decoded.seqno, 7);
+        assert_eq!(decoded.message, message);
+        assert_eq!(decoded.model_id(), Some("test-model"));
+        assert_eq!(decoded.conversation_id(), Some("encoding-conversation"));
+    }
+}
+
+#[test]
+fn bidi_append_binary_takes_precedence_over_hex() {
+    let message = pb::AgentClientMessage {
+        message: Some(pb::agent_client_message::Message::ClientHeartbeat(
+            Default::default(),
+        )),
+    };
+    let mut request = append_request(&message, true);
+    request.data = "not-hex".into();
+    assert_eq!(cursor::bidi::decode(&request).unwrap().message, message);
+}
+
+#[test]
+fn bidi_append_invalid_binary_is_not_replaced_by_hex() {
+    let message = pb::AgentClientMessage {
+        message: Some(pb::agent_client_message::Message::ClientHeartbeat(
+            Default::default(),
+        )),
+    };
+    let mut request = append_request(&message, false);
+    request.data_binary = vec![0xff];
+    assert!(cursor::bidi::decode(&request).is_err());
+}
+
+#[test]
+fn bidi_append_requires_a_request_id_for_both_encodings() {
+    let message = pb::AgentClientMessage {
+        message: Some(pb::agent_client_message::Message::ClientHeartbeat(
+            Default::default(),
+        )),
+    };
+    for binary in [false, true] {
+        for request_id in [None, Some(ai::BidiRequestId::default())] {
+            let mut request = append_request(&message, binary);
+            request.request_id = request_id;
+            let error = cursor::bidi::decode(&request).err().unwrap();
+            assert!(error
+                .to_string()
+                .contains("BidiAppend request_id is required"));
+        }
+    }
+}
+
+#[test]
+fn bidi_append_rejects_invalid_hex() {
+    let request = ai::BidiAppendRequest {
+        request_id: Some(ai::BidiRequestId {
+            request_id: "invalid-hex".into(),
+        }),
+        data: "not-hex".into(),
+        ..Default::default()
+    };
+    let error = cursor::bidi::decode(&request).err().unwrap();
+    assert!(error.to_string().contains("invalid BidiAppend hex"));
+}
+
+#[tokio::test]
+async fn bidi_append_accepts_both_encodings_with_plain_and_gzip_bodies() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let assets = PromptAssets::load(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("prompt/cursor")
+            .as_path(),
+    )
+    .unwrap();
+    let clients = NetworkClients::new(store.clone());
+    let registry = TransportRegistry::new(
+        store,
+        Arc::new(fake_provider::FakeProvider::default()),
+        PromptCompiler::new(assets),
+    );
+    let router = cursor::router(registry.clone(), clients).unwrap();
+    let message = pb::AgentClientMessage {
+        message: Some(pb::agent_client_message::Message::ClientHeartbeat(
+            Default::default(),
+        )),
+    };
+    for binary in [false, true] {
+        for gzip in [false, true] {
+            let request_id = format!("encoding-{binary}-{gzip}");
+            let handle = registry.get_or_create(&request_id).await.unwrap();
+            let mut request = append_request(&message, binary);
+            request.request_id = Some(ai::BidiRequestId { request_id });
+            request.append_seqno = 0;
+            let mut wire = request.encode_to_vec();
+            let mut request = Request::post("/aiserver.v1.BidiService/BidiAppend")
+                .header(header::CONTENT_TYPE, "application/proto");
+            if gzip {
+                let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+                encoder.write_all(&wire).unwrap();
+                wire = encoder.finish().unwrap();
+                request = request.header(header::CONTENT_ENCODING, "gzip");
+            }
+            let response = router
+                .clone()
+                .oneshot(request.body(Body::from(wire)).unwrap())
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = to_bytes(response.into_body(), 4096).await.unwrap();
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "binary={binary}, gzip={gzip}: {}",
+                String::from_utf8_lossy(&body)
+            );
+            let _: ai::BidiAppendResponse = connect::decode_unary(&body).unwrap();
+            handle
+                .command(cursor_server::cursor::conversation::TransportCommand::Disconnect)
+                .await
+                .unwrap();
+        }
+    }
+}
+
 #[tokio::test]
 async fn bidi_append_gzip_body_is_decompressed_before_protobuf_decode() {
     let (_directory, store) = fixtures::temp_store().await;
