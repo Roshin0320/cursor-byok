@@ -104,7 +104,8 @@ export type ProviderInvokeInput = {
 
 /**
  * `resource-error` 把失败归因到选中的资源,宿主据此更新资源状态,
- * 并可在尚未发出任何事件时(未来)换一个资源重试。`patch` 同时用于
+ * 在尚未发出任何模型事件时自动尝试其他可用资源,本次调用每个资源最多尝试一次。
+ * 已输出内容、取消或资源池耗尽后不再切换。`patch` 同时用于
  * 持久化成功调用的副作用,例如刷新后的 access token。
  */
 export type ProviderResult =

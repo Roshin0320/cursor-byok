@@ -60,6 +60,15 @@ impl PluginCatalog {
         })
     }
 
+    #[cfg(all(test, unix))]
+    pub(super) fn for_test(root: &Path) -> Result<Self> {
+        Ok(Self {
+            roots: vec![root.join("installed")],
+            definition_loader: PluginDefinitionLoader::for_test(&root.join("sdk"))?,
+            app_version: env!("CARGO_PKG_VERSION").into(),
+        })
+    }
+
     pub(crate) fn loader(&self) -> &PluginDefinitionLoader {
         &self.definition_loader
     }

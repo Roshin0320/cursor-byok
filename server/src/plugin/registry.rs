@@ -1,5 +1,10 @@
 //! Orchestrates plugin capabilities: resources, model catalogs, and invocation.
-use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
 
 use async_stream::try_stream;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -39,6 +44,10 @@ const OAUTH_SLOW_DOWN_STEP_MS: i64 = 5_000;
 const MAX_IMPORT_DRAFTS: usize = 256;
 /// How often account quotas and credential states are re-read from upstream.
 const RESOURCE_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+
+#[cfg(all(test, unix))]
+#[path = "registry_failover_tests.rs"]
+mod tests;
 
 #[derive(Clone)]
 pub struct PluginRegistry {
@@ -252,8 +261,8 @@ impl PluginRegistry {
         Ok(PluginInvocationPlan { model, request_url })
     }
 
-    /// 插件模型的统一 Provider 流:选首个可用资源,经 Worker 执行,
-    /// 事件与内置 Provider 走同一管道。未来的负载均衡在这里换资源重试。
+    /// Plugin calls fail over across ready accounts only before any plugin event.
+    /// Each initially eligible account is attempted at most once per invocation.
     pub fn stream_model(
         &self,
         invocation: ModelInvocation,
@@ -273,67 +282,118 @@ impl PluginRegistry {
                 .into_iter()
                 .find(|model| model.id == upstream_id)
                 .ok_or_else(|| Error::RunNotFound(format!("plugin model {model_id}")))?;
-            let resource = match &provider.resource_type {
-                Some(resource_type) => Some((
-                    resource_type.clone(),
-                    registry.select_resource(&plugin_id, resource_type).await?,
-                )),
-                None => None,
+            // Freeze membership, not credentials/state: concurrent refreshes cannot make
+            // this call loop forever, and each attempt reads the current account snapshot.
+            let mut remaining = match &provider.resource_type {
+                Some(resource_type) => registry.inner.state.resources(&plugin_id, resource_type).await?
+                    .into_iter().filter(|record| record.state.is_ready(now_ms()))
+                    .map(|record| record.id).collect::<HashSet<_>>(),
+                None => HashSet::new(),
             };
             let request = wire::llm_request(&invocation)?;
-            let params = serde_json::json!({
-                "providerId": provider_id,
-                "model": stored.snapshot(),
-                "resource": resource.as_ref().map(|(resource_type, record)| record.snapshot(resource_type)),
-                "request": request,
-            });
             let worker = registry.worker(&entry, &executable).await;
-            let mut items = worker.invoke_streaming("provider.invoke", params, cancellation.clone(), Some(recorder)).await?;
-            yield ModelEvent::Start { model_call_id: invocation.call_id.clone() };
-            while let Some(item) = items.recv().await {
-                match item {
-                    WorkerStreamItem::Event(event) => {
-                        yield wire::model_event(&event)?;
-                    }
-                    WorkerStreamItem::Result(result) => {
-                        let value = result?;
-                        let status = value.get("status").and_then(serde_json::Value::as_str).unwrap_or_default();
-                        let patch = value.get("patch")
-                            .filter(|patch| !patch.is_null())
-                            .map(|patch| serde_json::from_value::<ResourcePatch>(patch.clone()))
-                            .transpose()?;
-                        if let (Some(patch), Some((resource_type, record))) = (patch, resource.as_ref()) {
-                            if let Err(error) = registry.inner.state
-                                .apply_patch(&plugin_id, resource_type, &record.id, patch).await
-                            {
-                                tracing::warn!(plugin = %plugin_id, %error, "failed to apply plugin resource patch");
+            let mut previous_failure: Option<Error> = None;
+            let mut started = false;
+            'attempt: loop {
+                if cancellation.is_cancelled() {
+                    Err(Error::Cancelled)?;
+                }
+                let resource = match &provider.resource_type {
+                    Some(resource_type) => {
+                        let records = registry.inner.state.resources(&plugin_id, resource_type).await?
+                            .into_iter().filter(|record| remaining.contains(&record.id)).collect::<Vec<_>>();
+                        let record = match selection::preferred(&records, now_ms()).cloned() {
+                            Some(record) => record,
+                            None => {
+                                if let Some(error) = previous_failure.take() {
+                                    Err(error)?;
+                                }
+                                // Preserve the useful cooling/authorization reason on an empty pool.
+                                registry.select_resource(&plugin_id, resource_type).await?
                             }
+                        };
+                        if !remaining.contains(&record.id) {
+                            // A concurrent refresh/add must not expand this invocation's budget.
+                            Err(Error::Resource {
+                                message: "No untried plugin account is available for this call".into(),
+                                retryable: false,
+                            })?;
                         }
-                        match status {
-                            "completed" => return,
-                            "resource-error" => {
-                                let message = value.get("message")
-                                    .and_then(serde_json::Value::as_str)
-                                    .unwrap_or("plugin provider resource failed");
-                                Err(Error::Resource {
-                                    message: message.to_owned(),
-                                    retryable: false,
-                                })?;
+                        remaining.remove(&record.id);
+                        Some((resource_type.clone(), record))
+                    }
+                    None => None,
+                };
+                if let Some(error) = previous_failure.take() {
+                    // Keep the rejected response separate from the successful account's metrics.
+                    recorder.restart_attempt(&error).await?;
+                }
+                if cancellation.is_cancelled() {
+                    Err(Error::Cancelled)?;
+                }
+                let params = serde_json::json!({
+                    "providerId": provider_id,
+                    "model": stored.snapshot(),
+                    "resource": resource.as_ref().map(|(resource_type, record)| record.snapshot(resource_type)),
+                    "request": request,
+                });
+                let mut items = worker.invoke_streaming("provider.invoke", params, cancellation.clone(), Some(recorder.clone())).await?;
+                if !started {
+                    yield ModelEvent::Start { model_call_id: invocation.call_id.clone() };
+                    started = true;
+                }
+                let mut emitted = false;
+                while let Some(item) = items.recv().await {
+                    match item {
+                        WorkerStreamItem::Event(event) => {
+                            emitted = true;
+                            yield wire::model_event(&event)?;
+                        }
+                        WorkerStreamItem::Result(result) => {
+                            let value = result?;
+                            let status = value.get("status").and_then(serde_json::Value::as_str).unwrap_or_default();
+                            let patch = value.get("patch")
+                                .filter(|patch| !patch.is_null())
+                                .map(|patch| serde_json::from_value::<ResourcePatch>(patch.clone()))
+                                .transpose()?;
+                            // Credentials and cooldown must be saved before another account is tried.
+                            if let (Some(patch), Some((resource_type, record))) = (patch, resource.as_ref()) {
+                                registry.inner.state.apply_patch(&plugin_id, resource_type, &record.id, patch).await?;
                             }
-                            "request-error" => {
-                                let message = value.get("message")
-                                    .and_then(serde_json::Value::as_str)
-                                    .unwrap_or("plugin provider call failed");
-                                Err(Error::Provider(message.to_owned()))?;
-                            }
-                            status => {
-                                Err(Error::Protocol(format!("unknown plugin provider result: {status}")))?;
+                            match status {
+                                "completed" => return,
+                                "resource-error" => {
+                                    let message = value.get("message")
+                                        .and_then(serde_json::Value::as_str)
+                                        .unwrap_or("plugin provider resource failed");
+                                    let error = Error::Resource {
+                                        message: message.to_owned(),
+                                        retryable: false,
+                                    };
+                                    if cancellation.is_cancelled() {
+                                        Err(Error::Cancelled)?;
+                                    }
+                                    if !emitted && resource.is_some() && !remaining.is_empty() {
+                                        previous_failure = Some(error);
+                                        continue 'attempt;
+                                    }
+                                    Err(error)?;
+                                }
+                                "request-error" => {
+                                    let message = value.get("message")
+                                        .and_then(serde_json::Value::as_str)
+                                        .unwrap_or("plugin provider call failed");
+                                    Err(Error::Provider(message.to_owned()))?;
+                                }
+                                status => {
+                                    Err(Error::Protocol(format!("unknown plugin provider result: {status}")))?;
+                                }
                             }
                         }
                     }
                 }
+                Err(Error::Provider(format!("plugin '{plugin_id}' worker stopped mid-stream")))?;
             }
-            Err(Error::Provider(format!("plugin '{plugin_id}' worker stopped mid-stream")))?;
         })
     }
 

@@ -42,7 +42,7 @@ Independent versions of this fork start at **`1.1.0`**. These changes describe t
 
 - **Claude OAuth connection:** Integrate [upstream PR #492](https://github.com/leookun/cursor-byok/pull/492), including browser authorization, account identity, model discovery, and streaming Messages inference. The OAuth foundation is integrated upstream work, not wholly original to this fork.
 - **Claude subscription usage:** Show remaining 5-hour, weekly all-model, and model-specific quota percentages in plugin account management, plus monthly extra-usage spending, its cap, and prepaid usage-credit balance when returned by the provider.
-- **Quota-aware account selection:** Before each invocation, select the ready account with the earliest future weekly all-model quota reset. Unknown reset times rank later. Exhausted all-model quota puts the account into cooling when extra usage is disabled.
+- **Quota-aware selection and automatic account failover:** Prefer the ready account with the earliest future weekly all-model quota reset. If a plugin reports an account resource error, persist its cooldown/invalid state and rotated credentials first, then try another eligible account within the same invocation if no model event has been emitted. Each account is tried at most once; exhaustion returns an explicit error without requiring a new conversation.
 - **Independent background refresh:** Refresh eligible plugin resources immediately at service startup and every 60 seconds thereafter, regardless of whether the overview page is open. Account management also offers manual refresh.
 - **OAuth inference compatibility:** Following [upstream PR #493](https://github.com/leookun/cursor-byok/pull/493), prepend the fixed system block while keeping original instructions in a separate, unchanged block.
 
@@ -50,10 +50,11 @@ Independent versions of this fork start at **`1.1.0`**. These changes describe t
 
 - **Checkpoint history queries:** Constrain SQLite join order to avoid scanning all checkpoint/message associations while preserving message order. Query-plan and ordering regression tests cover this change; no unmeasured speedup is claimed.
 - **Credential and usage refresh:** Rotate tokens only when near expiry or after a usage-endpoint 401. Preserve existing usage on lookup failure and retain credentials that have already been rotated.
+- **Failover recording:** Keep each account attempt's request, response, usage, and timing separate. A rejected attempt can remain visible as a 429 record without becoming the invocation's final error after successful failover.
 - **Regression coverage:** Add tests for binary/hex payloads, HTTP/gzip transport, resource selection, plugin refresh, and competing state updates.
 
 > [!NOTE]
-> Account selection happens before a request; it does **not** cycle through every account within a failed invocation or route by model-specific quota. Usage can become stale if refresh fails. OAuth login and remaining quota do not guarantee inference access for every account/model. Provider policies and undocumented endpoints may change; test your connection and follow the provider's terms.
+> Failover is limited to plugin-reported account resource errors before any model event. It never replays a partially emitted response/tool call, a cancelled invocation, or a request-parameter error. Only accounts eligible at invocation start and not yet tried can be selected; the call does not wait out cooldowns or route by model-specific quota. Failed accounts retain their cooldown/invalid state, and an unavailable pool returns an error. Usage may be stale and remaining quota does not guarantee inference access. Respect provider limits and terms.
 
 Representative commits: `162e91c` (Agent compatibility and history queries), `0501a45` (PR #492 integration), `7a9d50d` (OAuth and plugin-state extensions), `7e1d11a` (usage and account selection), and `35b06e6` (binary BidiAppend). See the [Claude OAuth plugin documentation](./server/plugins/build-in/claude-auth/README.md) for implementation details and limitations.
 
@@ -80,6 +81,14 @@ Use the [upstream guide](https://docs.leokun.cn) for general setup. This README 
 
 > [!WARNING]
 > In-app update URLs and the updater verification key currently still use upstream configuration. **Update checks do not point to this fork.** Before independent releases, configure the fork's update endpoints and signing key as described under [CI and Releases](#ci-and-releases). Until then, obtain fork builds manually from this repository's Releases page.
+
+### Continue Existing Conversations After a BYOK Restart
+
+Current checkpoints store history using 32-byte Blob IDs and should survive a service restart without requiring a new conversation. This branch also includes an explicitly authorized, one-time inline-history importer: when sending a new user message, it validates historical JSON and completed tool rounds, converts messages to the current format, and waits for Cursor to acknowledge the Blobs before continuing. Successfully published checkpoints contain current-format references only.
+
+Historical text, `reasoning_content`, and `reasoning_signature` replay envelopes are preserved in the current checkpoint format. Completed historical tools are not re-executed, and unsupported content is not silently discarded. Mixed inline/reference histories, missing tool results, unknown fields, and pending tools are rejected with an explicit error. This importer does not resume unfinished old-format tools; the existing current-format tool-resume path remains unchanged.
+
+To try a build containing this fix, save your files, fully quit the old BYOK process, start the new build, and send a short message in the **existing conversation**. Do not clear the database, reset certificates, or reauthorize accounts. Simulated restart tests are not a guarantee that every real historical conversation can be imported.
 
 ## Model Configuration
 

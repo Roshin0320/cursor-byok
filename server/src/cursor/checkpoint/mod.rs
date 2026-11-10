@@ -2,6 +2,7 @@
 
 mod builder;
 mod derived;
+mod inline_history;
 pub mod messages;
 mod recovery;
 mod roots;

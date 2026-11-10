@@ -91,8 +91,12 @@ Usage refresh (host loop every 60 s, or the account's Refresh button)
 - HTTP 401 receives one refresh/retry before output starts. Stream-level errors and partially
   emitted responses are never retried by this plugin. HTTP 429 uses `Retry-After` for account
   cooling, or a 60-second local backoff if it is absent; this is not a subscription-reset estimate.
-  The error includes a validated upstream request ID when available. Remaining subscription quota
-  does not guarantee inference availability: the Messages endpoint can still return HTTP 429.
+  The error includes a validated upstream request ID when available. After persisting a resource
+  error, the host can switch to another ready account within the same invocation, but only before
+  any plugin model event. Each initially eligible account is tried at most once; cancellation,
+  partial output, and an exhausted pool stop failover. Cooldowns remain in force; this is not a
+  retry against a limited account. Remaining subscription quota does not guarantee inference
+  availability: the Messages endpoint can still return HTTP 429.
 - Quota details remain in plugin account management, not the data overview. The overview does not
   poll plugin accounts; the host-owned usage refresh loop is independent of the overview page.
 - Quota comes from the undocumented `/api/oauth/usage` endpoint that Claude Code's `/usage` reads.

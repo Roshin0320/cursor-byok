@@ -48,7 +48,7 @@ pub struct CursorRunContext {
 pub(crate) struct PrepareDependencies<'a> {
     pub compiler: &'a PromptCompiler,
     pub store: &'a Store,
-    pub checkpoint: &'a CheckpointBuilder,
+    pub checkpoint: &'a mut CheckpointBuilder,
     pub blob_sync: &'a BlobSynchronizer,
     pub context_sync: &'a RequestContextSynchronizer,
     pub local_rules_dir: Option<&'a std::path::Path>,
@@ -77,15 +77,25 @@ pub(crate) async fn prepare(
             .unwrap_or_else(|| request_id.into()),
     );
     let run_id = execution_run_id(request_id);
-    let mut base_messages = if request.conversation_state.is_some() {
-        Some(
-            checkpoint
-                .hydrate_messages(request.conversation_state.as_ref())
-                .await?,
-        )
-    } else {
-        None
+    let restored = match request.conversation_state.as_ref() {
+        Some(state) => Some(checkpoint.hydrate_messages(state).await?),
+        None => None,
     };
+    let imported_history = restored.as_ref().is_some_and(|history| history.imported);
+    if imported_history
+        && !matches!(
+            request
+                .action
+                .as_ref()
+                .and_then(|action| action.action.as_ref()),
+            Some(pb::conversation_action::Action::UserMessageAction(_))
+        )
+    {
+        return Err(Error::Protocol(
+            "Inline Cursor history can only be imported when sending a new user message".into(),
+        ));
+    }
+    let mut base_messages = restored.map(|history| history.messages);
     if let Some(trace) = blob_sync.trace() {
         let hydrated_messages = base_messages.as_deref().unwrap_or_default();
         let hydrated_images = hydrated_messages
@@ -115,6 +125,7 @@ pub(crate) async fn prepare(
             "hydrated_message_count": hydrated_messages.len(),
             "hydrated_image_count": hydrated_images,
             "selected_source": "root_prompt_messages_json",
+            "inline_history_imported": imported_history,
         });
         let encoded = serde_json::to_vec(&summary)?;
         trace.artifact("history_projection", "byok_server", &encoded, summary);
@@ -169,10 +180,21 @@ pub(crate) async fn prepare(
     };
     let proposed_base_checkpoint_id = match base_messages.as_mut() {
         Some(messages) if !messages.is_empty() => {
-            validate_prompt_root(messages)?;
+            if !imported_history || messages.iter().any(|message| message.role == Role::System) {
+                validate_prompt_root(messages)?;
+            }
             messages.retain(|message| {
                 !(message.role == Role::System && message.origin == Origin::Prompt)
             });
+            if imported_history {
+                checkpoint
+                    .import_history_roots(
+                        messages,
+                        &checkpoint_prompt.instructions,
+                        &model.model_id,
+                    )
+                    .await?;
+            }
             store.import_checkpoint(&conversation_id, messages).await?
         }
         Some(_) | None => store.ensure_conversation(&conversation_id).await?,
