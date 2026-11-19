@@ -146,16 +146,7 @@ fn decode_text(value: &Value) -> Result<MessageContent> {
             Some("text") => Ok(ContentPart::Text {
                 text: required_string(part, "text")?.into(),
             }),
-            Some("image") => {
-                let mime_type = required_string(part, "mimeType")?;
-                let encoded = required_string(part, "image")?;
-                Ok(ContentPart::Image {
-                    mime_type: mime_type.into(),
-                    data: STANDARD.decode(encoded).map_err(|error| {
-                        Error::Protocol(format!("invalid Cursor image base64: {error}"))
-                    })?,
-                })
-            }
+            Some("image") => decode_image(part),
             Some(kind) => Err(Error::Protocol(format!(
                 "unsupported Cursor message content part: {kind}"
             ))),
@@ -165,6 +156,35 @@ fn decode_text(value: &Value) -> Result<MessageContent> {
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(MessageContent::Parts { parts })
+}
+
+fn decode_image(part: &Value) -> Result<ContentPart> {
+    let mime_type = required_string(part, "mimeType")?;
+    let data = match part.get("image") {
+        Some(Value::String(encoded)) => STANDARD
+            .decode(encoded)
+            .map_err(|error| Error::Protocol(format!("invalid Cursor image base64: {error}")))?,
+        // Cursor's CoreMessage JSON codec tags Uint8Array bytes instead of using base64.
+        Some(Value::Object(bytes))
+            if bytes.get("__type").and_then(Value::as_str) == Some("Uint8Array") =>
+        {
+            let encoded = bytes.get("hex").and_then(Value::as_str).ok_or_else(|| {
+                Error::Protocol("Cursor image Uint8Array is missing hex data".into())
+            })?;
+            hex::decode(encoded)
+                .map_err(|_| Error::Protocol("invalid Cursor image Uint8Array hex data".into()))?
+        }
+        Some(_) => {
+            return Err(Error::Protocol(
+                "unsupported Cursor image representation".into(),
+            ));
+        }
+        None => return Err(Error::Protocol("Cursor message is missing image".into())),
+    };
+    Ok(ContentPart::Image {
+        mime_type: mime_type.into(),
+        data,
+    })
 }
 
 fn decode_assistant(value: &Value, internal_id: &str) -> Result<MessageContent> {
@@ -234,14 +254,19 @@ fn decode_tool_result(value: &Value) -> Result<ToolResultContent> {
         .and_then(Value::as_array)
         .and_then(|parts| parts.first())
         .ok_or_else(|| Error::Protocol("Cursor tool message has no result part".into()))?;
+    let result = part
+        .get("result")
+        .ok_or_else(|| Error::Protocol("Cursor tool result is missing result content".into()))?;
+    // Native Cursor tools can return JSON values. Preserve them as JSON text for
+    // the canonical tool-result contract instead of silently replacing them with "".
+    let content = match result {
+        Value::String(text) => text.clone(),
+        value => serde_json::to_string(value)?,
+    };
     Ok(ToolResultContent {
         call_id: required_string(part, "toolCallId")?.into(),
         name: required_string(part, "toolName")?.into(),
-        content: part
-            .get("result")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .into(),
+        content,
         is_error: part
             .get("isError")
             .and_then(Value::as_bool)

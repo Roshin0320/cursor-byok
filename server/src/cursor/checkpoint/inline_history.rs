@@ -224,7 +224,10 @@ fn validate_part(role: &str, part: &Value) -> Result<()> {
         }
         ("system" | "user", "image") => {
             fields(part, &["type", "image", "mimeType"])?;
-            string(part, "image")?;
+            if part.get("image").is_none() {
+                return Err(invalid("missing image content"));
+            }
+            // The shared message decoder validates both base64 and native Uint8Array bytes.
             string(part, "mimeType")?;
         }
         ("assistant", "reasoning") => {
@@ -521,6 +524,29 @@ mod tests {
             assert!(error.contains("inline root 0:"));
             assert!(!error.contains("secret"));
         }
+    }
+
+    #[test]
+    fn native_binary_image_uses_the_same_decoder_during_inline_import() {
+        let decoded = decode(&roots(vec![json!({"role":"user", "content":[
+            {"type":"image", "image":{"__type":"Uint8Array", "hex":"00017f80ff"}, "mimeType":"image/png"}
+        ]})])).unwrap();
+        assert_eq!(
+            decoded[0].content,
+            MessageContent::Parts {
+                parts: vec![ContentPart::Image {
+                    mime_type: "image/png".into(),
+                    data: vec![0, 1, 127, 128, 255]
+                }]
+            }
+        );
+        rejected(
+            vec![json!({"role":"user", "content":[
+                {"type":"image", "image":{"__type":"Uint8Array", "hex":"private-invalid-image"}, "mimeType":"image/png"}
+            ]})],
+            0,
+            "invalid message content",
+        );
     }
 
     #[test]

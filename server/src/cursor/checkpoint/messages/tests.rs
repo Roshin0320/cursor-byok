@@ -190,6 +190,50 @@ fn cursor_user_image_uses_image_field() {
 }
 
 #[test]
+fn native_cursor_binary_image_is_preserved_in_current_checkpoint_encoding() {
+    let wire = json!({
+        "role":"user", "content":[
+            {"type":"text", "text":"native screenshot"},
+            {"type":"image", "image":{"__type":"Uint8Array", "hex":"00017f80ff"}, "mimeType":"image/png"}
+        ]
+    });
+    let message = decode(&serde_json::to_vec(&wire).unwrap(), "native-user".into()).unwrap();
+    let MessageContent::Parts { parts } = &message.content else {
+        panic!()
+    };
+    assert_eq!(
+        parts[1],
+        ContentPart::Image {
+            mime_type: "image/png".into(),
+            data: vec![0, 1, 127, 128, 255],
+        }
+    );
+    let projected = project_messages(std::slice::from_ref(&message)).unwrap();
+    let encoded = wire_message(&projected[0], "model", None).unwrap();
+    assert_eq!(encoded["content"][1]["image"], "AAF/gP8=");
+    let recovered = decode(&serde_json::to_vec(&encoded).unwrap(), "native-user".into()).unwrap();
+    assert_eq!(recovered.content, message.content);
+}
+
+#[test]
+fn malformed_native_binary_images_are_rejected_without_echoing_image_data() {
+    for image in [
+        json!({"__type":"ArrayBuffer", "hex":"0001"}),
+        json!({"__type":"Uint8Array", "hex":"secret-not-hex"}),
+        json!({"__type":"Uint8Array", "hex":"0"}),
+        json!({"__type":"Uint8Array", "hex":123}),
+        json!({"hex":"0001"}),
+        json!(123),
+    ] {
+        let wire = json!({"role":"user", "content":[{"type":"image", "mimeType":"image/png", "image":image}]});
+        let error = decode(&serde_json::to_vec(&wire).unwrap(), "invalid-image".into())
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("secret-not-hex"));
+    }
+}
+
+#[test]
 fn repeated_cursor_wire_ids_do_not_merge_distinct_tool_rounds() {
     fn assistant(call_id: &str, internal_id: &str) -> CanonicalMessage {
         let wire = json!({
@@ -243,6 +287,51 @@ fn repeated_cursor_wire_ids_do_not_merge_distinct_tool_rounds() {
         &projected[2].content,
         ProjectedContent::Assistant { calls, .. } if calls[0].call_id == "b"
     ));
+}
+
+#[test]
+fn native_structured_tool_results_are_not_replaced_with_empty_text() {
+    for result in [
+        json!({"path":"/tmp/native", "lines":["first","second"], "success":true}),
+        json!([{"type":"text", "text":"native output"}]),
+        json!(null),
+        json!("plain text\nunchanged"),
+    ] {
+        let wire = json!({"role":"tool", "content":[{
+            "type":"tool-result", "toolCallId":"native-call", "toolName":"Read",
+            "result":result, "isError":true,
+        }]});
+        let message = decode(&serde_json::to_vec(&wire).unwrap(), "native-result".into()).unwrap();
+        let MessageContent::ToolResult(decoded) = &message.content else {
+            panic!()
+        };
+        assert!(decoded.is_error);
+        if let Some(text) = result.as_str() {
+            assert_eq!(decoded.content, text);
+        } else {
+            assert_eq!(
+                serde_json::from_str::<Value>(&decoded.content).unwrap(),
+                result
+            );
+        }
+        let projected = project_messages(std::slice::from_ref(&message)).unwrap();
+        let encoded = wire_message(&projected[0], "model", None).unwrap();
+        let recovered = decode(
+            &serde_json::to_vec(&encoded).unwrap(),
+            "native-result".into(),
+        )
+        .unwrap();
+        assert_eq!(recovered.content, message.content);
+    }
+}
+
+#[test]
+fn native_tool_result_without_content_is_rejected() {
+    let wire = json!({"role":"tool", "content":[{
+        "type":"tool-result", "toolCallId":"native-call", "toolName":"Read"
+    }]});
+    let error = decode(&serde_json::to_vec(&wire).unwrap(), "missing-result".into()).unwrap_err();
+    assert!(error.to_string().contains("missing result content"));
 }
 
 #[test]

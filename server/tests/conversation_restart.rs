@@ -263,6 +263,127 @@ async fn independent_conversations_keep_history_after_store_and_registry_restart
     second.shutdown().await;
 }
 
+fn assert_native_image(history: &[ProjectedMessage]) {
+    let images = history
+        .iter()
+        .flat_map(|message| match &message.content {
+            ProjectedContent::Parts(parts) => parts.as_slice(),
+            _ => &[],
+        })
+        .filter_map(|part| match part {
+            ContentPart::Image { mime_type, data } => Some((mime_type.as_str(), data.as_slice())),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        images,
+        vec![("image/png", [0, 1, 127, 128, 255].as_slice())]
+    );
+    assert!(has_text(history, "native question"));
+    assert!(has_text(history, "native answer"));
+    let result = history
+        .iter()
+        .find_map(|message| match &message.content {
+            ProjectedContent::ToolResult(result) if result.call_id == "native-read" => Some(result),
+            _ => None,
+        })
+        .expect("native tool result");
+    assert_eq!(
+        serde_json::from_str::<Value>(&result.content).unwrap(),
+        json!({"path":"/tmp/native", "content":"native file contents", "success":true})
+    );
+    let reasoning = history
+        .iter()
+        .find_map(|message| match &message.content {
+            ProjectedContent::Assistant {
+                replay_state: Some(state),
+                ..
+            } => Some(state),
+            _ => None,
+        })
+        .expect("native reasoning signature");
+    assert_eq!(reasoning.provider_kind, "cursor_opaque");
+    assert_eq!(reasoning.value, json!("native-opaque-signature"));
+}
+
+#[tokio::test]
+async fn native_model_blob_history_with_binary_images_continues_and_survives_restart() {
+    let (directory, store) = fixtures::temp_store().await;
+    let provider = fake_provider::FakeProvider::default();
+    reply(&provider, "BYOK continuation");
+    let first = registry(store.clone(), &provider);
+    let roots = [
+        json!({"role":"system", "content":"native instructions"}),
+        json!({"role":"user", "content":[
+            {"type":"text", "text":"native question"},
+            {"type":"image", "image":{"__type":"Uint8Array", "hex":"00017f80ff"}, "mimeType":"image/png"}
+        ]}),
+        json!({"role":"assistant", "content":[
+            {"type":"reasoning", "text":"native thought", "signature":"native-opaque-signature"},
+            {"type":"tool-call", "toolCallId":"native-read", "toolName":"Read", "args":{"path":"/tmp/native"}}
+        ]}),
+        json!({"role":"tool", "content":[{"type":"tool-result", "toolCallId":"native-read", "toolName":"Read", "result":{"path":"/tmp/native", "content":"native file contents", "success":true}}]}),
+        json!({"role":"assistant", "content":[{"type":"text", "text":"native answer"}]}),
+    ];
+    // Start with client-owned native blobs, not BYOK-generated messages or a warm server CAS.
+    let mut blobs = ClientBlobs::new();
+    let mut state = pb::ConversationStateStructure::default();
+    for root in roots {
+        let data = serde_json::to_vec(&root).unwrap();
+        let id = BlobId::digest(&data).as_bytes().to_vec();
+        assert!(store
+            .get_blob(&BlobId::from_bytes(&id).unwrap())
+            .await
+            .unwrap()
+            .is_none());
+        blobs.insert(id.clone(), data);
+        state.root_prompt_messages_json.push(id);
+    }
+    let original_refs = state.root_prompt_messages_json.clone();
+    let continued = drive(
+        &first,
+        "switch-from-native",
+        request("native", "continue with BYOK", Some(state)),
+        &mut blobs,
+    )
+    .await
+    .unwrap();
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1);
+    assert_native_image(&requests[0].history);
+    assert_eq!(
+        &continued.root_prompt_messages_json[1..original_refs.len()],
+        &original_refs[1..]
+    );
+    first.shutdown().await;
+    drop(first);
+    store.pool().close().await;
+    drop(store);
+
+    let reopened = Store::connect(&format!(
+        "sqlite://{}",
+        directory.path().join("test.db").display()
+    ))
+    .await
+    .unwrap();
+    let provider = fake_provider::FakeProvider::default();
+    reply(&provider, "continued after restart");
+    let second = registry(reopened, &provider);
+    drive(
+        &second,
+        "native-after-restart",
+        request("native", "continue again", Some(continued)),
+        &mut blobs,
+    )
+    .await
+    .unwrap();
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1);
+    assert_native_image(&requests[0].history);
+    assert!(has_text(&requests[0].history, "BYOK continuation"));
+    second.shutdown().await;
+}
+
 fn historical_replay() -> Value {
     json!({"provider_kind":"openai_responses", "value":{"items":[
         {"type":"reasoning", "id":"historical-reasoning", "status":"completed",
