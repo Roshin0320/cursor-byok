@@ -534,6 +534,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn compound_account_keys_keep_shared_workspace_users_and_update_on_reimport() {
+        let (root, store) = store();
+        let drafts = |generation| {
+            (0..21)
+                .map(|index| {
+                    let workspace = if index < 4 {
+                        "shared-workspace".to_owned()
+                    } else {
+                        format!("workspace-{index}")
+                    };
+                    ResourceDraft {
+                        key: format!(
+                            "codex:{}",
+                            serde_json::json!([workspace, format!("user-{index}")])
+                        ),
+                        private_data: serde_json::json!({"user": index, "generation": generation}),
+                        state: None,
+                    }
+                })
+                .collect()
+        };
+        let first = store
+            .upsert_resources("dev.example.codex", "account", drafts(1))
+            .await
+            .unwrap();
+        assert_eq!((first.added, first.updated), (21, 0));
+        let original = store
+            .resources("dev.example.codex", "account")
+            .await
+            .unwrap();
+        assert_eq!(original.len(), 21);
+        let reopened =
+            PluginStateStore::new(PluginDataStore::for_test(root.path().join("data")).unwrap());
+        let second = reopened
+            .upsert_resources("dev.example.codex", "account", drafts(2))
+            .await
+            .unwrap();
+        assert_eq!((second.added, second.updated), (0, 21));
+        let records = reopened
+            .resources("dev.example.codex", "account")
+            .await
+            .unwrap();
+        assert_eq!(records.len(), 21);
+        for (before, after) in original.iter().zip(&records) {
+            assert_eq!(before.id, after.id);
+            assert_eq!(before.key, after.key);
+            assert_eq!(before.created_at_ms, after.created_at_ms);
+            assert_eq!(before.private_data["user"], after.private_data["user"]);
+            assert_eq!(after.private_data["generation"], 2);
+        }
+    }
+
+    #[tokio::test]
     async fn conditional_patch_skips_a_record_changed_since_its_snapshot() {
         let (_root, store) = store();
         let draft = |token: &str| ResourceDraft {

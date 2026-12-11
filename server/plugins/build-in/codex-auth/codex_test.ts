@@ -14,6 +14,7 @@ import {
   accountIdentity,
   consumeResetCardAction,
   credentialDraft,
+  credentialImport,
   listResetCardsAction,
   parseCodexUsage,
   parseCredentialFiles,
@@ -64,7 +65,7 @@ function snapshot(privateData: JsonValue): ResourceSnapshot {
   return {
     id: "resource-1",
     type: RESOURCE_TYPE,
-    key: "codex:acct-1",
+    key: 'codex:["acct-1","subject-1"]',
     privateData,
     state: { status: "ready" },
   };
@@ -86,14 +87,14 @@ function request(): LlmRequest {
   };
 }
 
-Deno.test("account identity prioritizes ChatGPT account ID and drafts keep tokens private-side", async () => {
+Deno.test("account identity includes workspace and user and drafts keep tokens private-side", async () => {
   const token = jwt({
     "https://api.openai.com/auth": { chatgpt_account_id: "acct-1" },
     sub: "subject-1",
     email: "person@example.com",
   });
   assertEquals(await accountIdentity(token), {
-    key: "codex:acct-1",
+    key: 'codex:["acct-1","subject-1"]',
     displayName: "person@example.com",
   });
   const draft = await credentialDraft({
@@ -101,10 +102,132 @@ Deno.test("account identity prioritizes ChatGPT account ID and drafts keep token
     refreshToken: null,
     displayName: null,
   });
-  assertEquals(draft.key, "codex:acct-1");
+  assertEquals(draft.key, 'codex:["acct-1","subject-1"]');
   const view = presentAccount(snapshot(draft.privateData));
   assert(!JSON.stringify(view).includes(token), "resource view exposed an access token");
   assertEquals(view.displayName, "person@example.com");
+});
+
+Deno.test("different users sharing a ChatGPT account have distinct resource keys", async () => {
+  const keys = await Promise.all(["user-a", "user-b", "user-c", "user-d"].map(async (sub) => {
+    const identity = await accountIdentity(jwt({
+      sub,
+      "https://api.openai.com/auth": { chatgpt_account_id: "shared-workspace" },
+    }));
+    return identity.key;
+  }));
+  assertEquals(new Set(keys).size, 4);
+});
+
+Deno.test("resource keys are stable across token rotation and display changes", async () => {
+  const first = await credentialDraft({
+    accessToken: jwt({
+      sub: "user-a",
+      exp: 100,
+      email: "before@example.com",
+      "https://api.openai.com/auth": { chatgpt_account_id: "workspace-a" },
+    }),
+    refreshToken: "old-refresh",
+    displayName: "Before",
+  });
+  const rotated = await credentialDraft({
+    accessToken: jwt({
+      sub: "user-a",
+      exp: 200,
+      email: "after@example.com",
+      "https://api.openai.com/auth": { chatgpt_account_id: "workspace-a" },
+    }),
+    refreshToken: "new-refresh",
+    displayName: "After",
+  });
+  assertEquals(first.key, rotated.key);
+  assert(first.privateData !== rotated.privateData);
+  assertEquals((rotated.privateData as Record<string, JsonValue>).refreshToken, "new-refresh");
+});
+
+Deno.test("one user in distinct workspaces stays distinct including explicit account selection", async () => {
+  const token = jwt({
+    sub: "user-a",
+    "https://api.openai.com/auth": { chatgpt_account_id: "workspace-a" },
+  });
+  const first = await accountIdentity(token);
+  const explicit = await accountIdentity(token, "workspace-a");
+  const other = await accountIdentity(token, "workspace-b");
+  assertEquals(first.key, explicit.key);
+  assert(first.key !== other.key);
+});
+
+Deno.test("identity uses namespaced user claims and profile email when subject is absent", async () => {
+  for (const field of ["chatgpt_user_id", "user_id"]) {
+    const a = await accountIdentity(jwt({
+      "https://api.openai.com/auth": {
+        chatgpt_account_id: "shared-workspace",
+        [field]: "user-a",
+      },
+    }));
+    const b = await accountIdentity(jwt({
+      "https://api.openai.com/auth": {
+        chatgpt_account_id: "shared-workspace",
+        [field]: "user-b",
+      },
+    }));
+    assert(a.key !== b.key);
+  }
+  const a = await accountIdentity(jwt({
+    "https://api.openai.com/auth": {
+      chatgpt_account_id: "shared-workspace",
+    },
+    "https://api.openai.com/profile": { email: "person-a@example.com" },
+  }));
+  const b = await accountIdentity(jwt({
+    "https://api.openai.com/auth": {
+      chatgpt_account_id: "shared-workspace",
+    },
+    "https://api.openai.com/profile": { email: "person-b@example.com" },
+  }));
+  assert(a.key !== b.key);
+  assertEquals(a.displayName, "person-a@example.com");
+});
+
+Deno.test("unknown users are not merged solely because account IDs match", async () => {
+  const a = await accountIdentity("opaque-token-a", "shared-workspace");
+  const b = await accountIdentity("opaque-token-b", "shared-workspace");
+  assert(a.key !== b.key);
+  assertEquals((await accountIdentity("opaque-token-a", "shared-workspace")).key, a.key);
+  assert(!a.key.includes("opaque-token-a"));
+});
+
+Deno.test("compound resource keys cannot collide through delimiter placement", async () => {
+  const a = await accountIdentity(jwt({ sub: "c" }), "a:b");
+  const b = await accountIdentity(jwt({ sub: "b:c" }), "a");
+  assert(a.key !== b.key);
+});
+
+Deno.test("batch import retains 21 users when four share an account ID", async () => {
+  const files = Array.from({ length: 21 }, (_, index) => ({
+    name: `synthetic-${index}.json`,
+    content: JSON.stringify({
+      tokens: {
+        account_id: index < 4 ? "shared-workspace" : `workspace-${index}`,
+        access_token: jwt({
+          sub: `user-${index}`,
+          exp: 100,
+          "https://api.openai.com/auth": {
+            chatgpt_account_id: index < 4 ? "shared-workspace" : `workspace-${index}`,
+          },
+        }),
+        refresh_token: `refresh-${index}`,
+      },
+    }),
+  }));
+  const parsed = await credentialImport.parse(files, context({}));
+  assertEquals(parsed.resources.length, 21);
+  assertEquals(new Set(parsed.resources.map((resource) => resource.key)).size, 21);
+  const again = await credentialImport.parse(files, context({}));
+  assertEquals(
+    again.resources.map((resource) => resource.key),
+    parsed.resources.map((resource) => resource.key),
+  );
 });
 
 Deno.test("credential import accepts Codex auth JSON files", () => {
@@ -337,7 +460,7 @@ Deno.test("device OAuth begins with a host-held session and completes with a res
 
   const polled = await codexDeviceOAuth.poll(begun.session, flowContext);
   assert(polled.status === "completed", `expected completed, received ${polled.status}`);
-  assertEquals(polled.resources[0].key, "codex:acct-oauth");
+  assertEquals(polled.resources[0].key, 'codex:["acct-oauth","oauth@example.com"]');
   assertEquals(requestNumber, 3);
 });
 

@@ -116,16 +116,19 @@ export async function accountIdentity(
   accountId?: string | null,
 ): Promise<{ key: string; displayName: string }> {
   const payload = decodeJwtPayload(accessToken);
-  const identity = accountId ?? chatGptAccountId(accessToken) ??
-    claim(payload, "sub") ??
-    claim(payload, "email") ??
-    await tokenFingerprint(accessToken);
+  const auth = object(payload?.["https://api.openai.com/auth"]);
+  const workspace = text(accountId) ?? chatGptAccountId(accessToken);
+  const user = claim(payload, "sub") ?? text(auth?.chatgpt_user_id) ?? text(auth?.user_id) ??
+    claim(payload, "email") ?? profileEmail(payload) ?? await tokenFingerprint(accessToken);
+  // Account IDs can identify a shared workspace, not an individual user. Encode
+  // both dimensions unambiguously; token rotation and display names are not identity.
+  const key = `codex:${JSON.stringify([workspace, user])}`;
   const displayName = claim(payload, "email") ??
     profileEmail(payload) ??
     claim(payload, "preferred_username") ??
     claim(payload, "name") ??
-    identity;
-  return { key: `codex:${identity}`, displayName };
+    workspace ?? user;
+  return { key, displayName };
 }
 
 export async function credentialDraft(credential: CredentialCandidate): Promise<ResourceDraft> {
